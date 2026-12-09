@@ -1,4 +1,4 @@
-name: Build ZWRT F7005TV3 - lumen + honk (separate)
+name: Build ZWRT F7005TV3 - lumen + honk (v2 locked)
 
 on:
   workflow_dispatch:
@@ -23,8 +23,8 @@ jobs:
             device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 \
             libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libncurses-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
-            lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
+            libffi-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconfig pkg-config \
             python3 python3-pip python3-ply python3-docutils python3-pyelftools \
             qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd dwarves libbpf-dev
@@ -45,6 +45,19 @@ jobs:
           ./scripts/feeds update daeuniverse
           git clone --branch v0.1.0-beta.7 https://github.com/daeuniverse/honk.git feeds/daeuniverse/honk/src
           ./scripts/feeds install -a
+
+      - name: Pin honk dependency versions (avoid GTK/gdk-sys pull-in)
+        working-directory: zwrt
+        run: |
+          BUILD_SH="feeds/daeuniverse/honk/build.sh"
+          LOCK="feeds/daeuniverse/honk/src/Cargo.lock"
+          echo "=== lockfile GTK check (should be empty) ==="
+          grep -iE 'gdk|gtk|libffi' "$LOCK" || echo "clean: no GTK deps in lockfile"
+          echo "=== patch build.sh: add --locked to cargo build ==="
+          grep -n 'cargo build' "$BUILD_SH"
+          sed -i 's/cargo build --release -p honk-core/cargo build --locked --release -p honk-core/' "$BUILD_SH"
+          echo "=== after patch ==="
+          grep -n 'cargo build' "$BUILD_SH"
 
       - name: Enable BTF and NFQUEUE in kernel config
         working-directory: zwrt
@@ -109,7 +122,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="f7005tv3-lumen-honk-$(date +%Y%m%d-%H%M)"
+          TAG="f7005tv3-lumen-honk-v2-$(date +%Y%m%d-%H%M)"
           gh release create "$TAG" out/* \
-            --title "ZWRT F7005TV3 + lumen + honk $TAG" \
-            --notes "Separate build from build.yml. ZWRT master with luci-app-lumen and honk enabled. Files: initramfs.itb (TFTP boot) + squashfs-sysupgrade.bin (persistent)."
+            --title "ZWRT F7005TV3 + lumen + honk v2 $TAG" \
+            --notes "Independent build. Pinned honk deps with --locked to avoid GTK/gdk-sys pull-in. Files: initramfs.itb (TFTP boot) + squashfs-sysupgrade.bin (persistent)."
