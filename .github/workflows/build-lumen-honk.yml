@@ -1,0 +1,115 @@
+name: Build ZWRT F7005TV3 - lumen + honk (separate)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt update -y
+          sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd dwarves libbpf-dev
+
+      - name: Clone ZWRT source
+        run: git clone --depth 1 https://github.com/fxfall/ZWRT.git zwrt
+
+      - name: Update feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Add daeuniverse feed and honk source
+        working-directory: zwrt
+        run: |
+          echo "src-git daeuniverse https://github.com/daeuniverse/openwrt-packages.git" >> feeds.conf.default
+          ./scripts/feeds update daeuniverse
+          git clone --branch v0.1.0-beta.7 https://github.com/daeuniverse/honk.git feeds/daeuniverse/honk/src
+          ./scripts/feeds install -a
+
+      - name: Enable BTF and NFQUEUE in kernel config
+        working-directory: zwrt
+        run: |
+          CFG="target/linux/zte/zx279133/config-7.3"
+          echo "# honk prerequisites" >> "$CFG"
+          for opt in \
+            CONFIG_DEBUG_INFO_BTF=y \
+            CONFIG_NFT_QUEUE=y \
+            CONFIG_NETFILTER_NETLINK_QUEUE=y \
+            CONFIG_NF_TABLES_INET=y; do
+            key="${opt%%=*}"
+            if grep -q "^# ${key} is not set" "$CFG"; then
+              sed -i "s/^# ${key} is not set/${opt}/" "$CFG"
+            elif ! grep -q "^${key}=" "$CFG"; then
+              echo "$opt" >> "$CFG"
+            fi
+          done
+          echo "=== BTF/NFQUEUE check ==="
+          grep -E 'DEBUG_INFO_BTF|NFT_QUEUE|NETFILTER_NETLINK_QUEUE|NF_TABLES_INET' "$CFG"
+
+      - name: Configure for F7005TV3 (lumen + honk)
+        working-directory: zwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_luci-app-lumen=y
+          CONFIG_PACKAGE_honk=y
+          CONFIG_PACKAGE_luci-app-honk=y
+          CONFIG_PACKAGE_vmlinux-btf-builtin=y
+          EOF
+          make defconfig
+          echo "=== Selected target ==="
+          grep -E '^CONFIG_TARGET_.*(zte|DEVICE)' .config | head -20
+          echo "=== lumen / honk ==="
+          grep -iE 'lumen|honk|btf' .config | head -40
+
+      - name: Download sources
+        working-directory: zwrt
+        run: make download -j8 || make download -j1
+
+      - name: Build firmware
+        working-directory: zwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          echo "=== Build output ==="
+          ls -lh zwrt/bin/targets/zte/zx279133/ || true
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*initramfs.itb out/ 2>/dev/null || true
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*squashfs-sysupgrade.bin out/ 2>/dev/null || true
+          echo "=== Artifacts to release ==="
+          ls -lh out/
+          test -n "$(ls -A out/)" || { echo "ERROR: no firmware produced"; exit 1; }
+
+      - name: Publish firmware release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="f7005tv3-lumen-honk-$(date +%Y%m%d-%H%M)"
+          gh release create "$TAG" out/* \
+            --title "ZWRT F7005TV3 + lumen + honk $TAG" \
+            --notes "Separate build from build.yml. ZWRT master with luci-app-lumen and honk enabled. Files: initramfs.itb (TFTP boot) + squashfs-sysupgrade.bin (persistent)."
