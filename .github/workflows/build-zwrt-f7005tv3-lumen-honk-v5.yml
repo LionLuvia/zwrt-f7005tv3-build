@@ -1,0 +1,163 @@
+name: Build ZWRT F7005TV3 - lumen + honk (v5 kernel BTF fix)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt update -y
+          sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 \
+            libclang-dev libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd dwarves libbpf-dev
+
+      - name: Clone ZWRT source
+        run: git clone --depth 1 https://github.com/fxfall/ZWRT.git zwrt
+
+      - name: Update feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Add daeuniverse feed and honk source
+        working-directory: zwrt
+        run: |
+          echo "src-git daeuniverse https://github.com/daeuniverse/openwrt-packages.git" >> feeds.conf.default
+          ./scripts/feeds update daeuniverse
+          git clone --branch v0.1.0-beta.7 https://github.com/daeuniverse/honk.git feeds/daeuniverse/honk/src
+          ./scripts/feeds install -a
+
+      - name: Install Rust toolchains and target for honk
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "rustup not found, installing..."
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          . "$HOME/.cargo/env"
+          echo "=== rustup ==="
+          rustup --version
+          echo "=== stable 1.100.0 + aarch64 musl target ==="
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          rustup target add aarch64-unknown-linux-musl --toolchain 1.100.0
+          echo "=== nightly for eBPF (rust-src + llvm-tools) ==="
+          rustup toolchain install nightly-2026-10-20 --profile minimal --component rust-src,llvm-tools
+          echo "=== bpf-linker 0.11.0 (pinned) ==="
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v0.11.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "10f62ba9ab7e544d538370552660efcb4f1a19153d5752bbf0f6b51f3bada450  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$HOME/.cargo/bin"
+          bpf-linker --version
+          echo "=== installed targets (stable) ==="
+          rustup target list --installed --toolchain 1.100.0
+
+      - name: Pin honk dependency versions (avoid GTK/gdk-sys pull-in)
+        working-directory: zwrt
+        run: |
+          BUILD_SH="feeds/daeuniverse/honk/build.sh"
+          LOCK="feeds/daeuniverse/honk/src/Cargo.lock"
+          echo "=== lockfile GTK check (should be empty) ==="
+          grep -iE 'gdk|gtk|libffi' "$LOCK" || echo "clean: no GTK deps in lockfile"
+          echo "=== patch build.sh: add --locked to cargo build ==="
+          grep -n 'cargo build' "$BUILD_SH"
+          sed -i 's/cargo build --release -p honk-core/cargo build --locked --release -p honk-core/' "$BUILD_SH"
+          echo "=== after patch ==="
+          grep -n 'cargo build' "$BUILD_SH"
+
+      - name: Enable kernel BTF and NFQUEUE (v5: DEBUG_INFO + DEBUG_INFO_BTF)
+        working-directory: zwrt
+        run: |
+          CFG="target/linux/zte/zx279133/config-7.3"
+          echo "# honk prerequisites v5" >> "$CFG"
+          for opt in \
+            CONFIG_DEBUG_INFO=y \
+            CONFIG_DEBUG_INFO_BTF=y \
+            CONFIG_NFT_QUEUE=y \
+            CONFIG_NETFILTER_NETLINK_QUEUE=y \
+            CONFIG_NF_TABLES_INET=y; do
+            key="${opt%%=*}"
+            if grep -q "^# ${key} is not set" "$CFG"; then
+              sed -i "s/^# ${key} is not set/${opt}/" "$CFG"
+            elif ! grep -q "^${key}=" "$CFG"; then
+              echo "$opt" >> "$CFG"
+            fi
+          done
+          if grep -q '^CONFIG_DEBUG_INFO_REDUCED=y' "$CFG"; then
+            sed -i 's/^CONFIG_DEBUG_INFO_REDUCED=y/# CONFIG_DEBUG_INFO_REDUCED is not set/' "$CFG"
+          fi
+          echo "=== BTF/NFQUEUE check in target config ==="
+          grep -E 'DEBUG_INFO|DEBUG_INFO_BTF|NFT_QUEUE|NETFILTER_NETLINK_QUEUE|NF_TABLES_INET' "$CFG"
+
+      - name: Configure for F7005TV3 (lumen + honk + kernel BTF)
+        working-directory: zwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_DEVEL=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_BPF_SYSCALL=y
+          CONFIG_KERNEL_CGROUP_BPF=y
+          CONFIG_PACKAGE_luci-app-lumen=y
+          CONFIG_PACKAGE_honk=y
+          CONFIG_PACKAGE_luci-app-honk=y
+          CONFIG_PACKAGE_vmlinux-btf-builtin=y
+          EOF
+          make defconfig
+          echo "=== Selected target ==="
+          grep -E '^CONFIG_TARGET_.*(zte|DEVICE)' .config | head -20
+          echo "=== lumen / honk / BTF ==="
+          grep -iE 'lumen|honk|btf|debug_info' .config | head -60
+          echo "=== kernel config after defconfig ==="
+          grep -E 'CONFIG_DEBUG_INFO|CONFIG_DEBUG_INFO_BTF' target/linux/zte/zx279133/config-7.3 || true
+
+      - name: Download sources
+        working-directory: zwrt
+        run: make download -j8 || make download -j1
+
+      - name: Build firmware
+        working-directory: zwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          echo "=== Build output ==="
+          ls -lh zwrt/bin/targets/zte/zx279133/ || true
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*initramfs.itb out/ 2>/dev/null || true
+          cp zwrt/bin/targets/zte/zx279133/*f7005tv3*squashfs-sysupgrade.bin out/ 2>/dev/null || true
+          echo "=== Artifacts to release ==="
+          ls -lh out/
+          test -n "$(ls -A out/)" || { echo "ERROR: no firmware produced"; exit 1; }
+
+      - name: Publish firmware release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="f7005tv3-lumen-honk-v5-$(date +%Y%m%d-%H%M)"
+          gh release create "$TAG" out/* \
+            --title "ZWRT F7005TV3 + lumen + honk v5 $TAG" \
+            --notes "v5 fixes the missing kernel BTF found in v4 runtime test. Added CONFIG_DEBUG_INFO=y plus CONFIG_KERNEL_DEBUG_INFO_BTF=y and disabled DEBUG_INFO_REDUCED, so honk can load CO-RE eBPF. Same Rust toolchain and --locked honk build as v4. Files: initramfs.itb (TFTP test) + squashfs-sysupgrade.bin (persistent)."
