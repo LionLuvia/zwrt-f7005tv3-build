@@ -83,7 +83,7 @@ jobs:
           echo "=== after patch ==="
           grep -n 'cargo build' "$BUILD_SH"
 
-      - name: Enable kernel BTF and NFQUEUE (v5: DEBUG_INFO + DEBUG_INFO_BTF)
+      - name: "Enable kernel BTF and NFQUEUE (v5 - DEBUG_INFO + DEBUG_INFO_BTF)"
         working-directory: zwrt
         run: |
           CFG="target/linux/zte/zx279133/config-7.3"
