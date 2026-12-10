@@ -1,4 +1,4 @@
-name: Build ZWRT F7005TV3 - lumen + honk (v6 kernel BTF fix)
+name: Build ZWRT F7005TV3 - lumen + honk (v6 BTF fix + serial download)
 
 on:
   workflow_dispatch:
@@ -149,9 +149,25 @@ jobs:
           fi
           echo "BTF gate: OK - kernel BTF options accepted by OpenWrt Kconfig"
 
-      - name: Download sources
+      - name: Download sources (serial, verbose, timeout-guarded)
         working-directory: zwrt
-        run: make download -j8 || make download -j1
+        run: |
+          set +e
+          echo "=== download start: $(date -u) ==="
+          # v6 hang fix: -j8 parallel download deadlocked on one package for 2h.
+          # Serial (-j1) + verbose (V=s) so the culprit URL is visible, plus a hard 40-min cap.
+          timeout 2400 make download -j1 V=s > /tmp/dl.log 2>&1
+          rc=$?
+          echo "=== download exit code: $rc (124 = timeout, 0 = ok) ==="
+          echo "=== last 40 lines ==="
+          tail -n 40 /tmp/dl.log
+          if [ "$rc" -ne 0 ]; then
+            echo "=== last requested URLs (likely culprit) ==="
+            grep -E 'Downloading:|No more mirrors|failed|Timeout|timed out' /tmp/dl.log | tail -20
+            echo "::error::make download failed or timed out (rc=$rc) - see URL list above"
+            exit 1
+          fi
+          echo "=== download OK ==="
 
       - name: Build firmware
         working-directory: zwrt
