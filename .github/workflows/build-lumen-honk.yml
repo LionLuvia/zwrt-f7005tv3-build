@@ -1,4 +1,4 @@
-name: Build ZWRT F7005TV3 - lumen + honk (v3 locked)
+name: Build ZWRT F7005TV3 - lumen + honk (v4 full toolchain)
 
 on:
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
             binutils bison build-essential bzip2 ccache clang cmake cpio curl \
             device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 \
-            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libncurses-dev libpython3-dev \
+            libclang-dev libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libncurses-dev libpython3-dev \
             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
             lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf \
             python3 python3-pip python3-ply python3-docutils python3-pyelftools \
@@ -45,6 +45,30 @@ jobs:
           ./scripts/feeds update daeuniverse
           git clone --branch v0.1.0-beta.7 https://github.com/daeuniverse/honk.git feeds/daeuniverse/honk/src
           ./scripts/feeds install -a
+
+      - name: Install Rust toolchains and target for honk
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "rustup not found, installing..."
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          . "$HOME/.cargo/env"
+          echo "=== rustup ==="
+          rustup --version
+          echo "=== stable 1.100.0 + aarch64 musl target ==="
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          rustup target add aarch64-unknown-linux-musl --toolchain 1.100.0
+          echo "=== nightly for eBPF (rust-src + llvm-tools) ==="
+          rustup toolchain install nightly-2026-10-20 --profile minimal --component rust-src,llvm-tools
+          echo "=== bpf-linker 0.11.0 (pinned) ==="
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v0.11.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "10f62ba9ab7e544d538370552660efcb4f1a19153d5752bbf0f6b51f3bada450  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$HOME/.cargo/bin"
+          bpf-linker --version
+          echo "=== installed targets (stable) ==="
+          rustup target list --installed --toolchain 1.100.0
 
       - name: Pin honk dependency versions (avoid GTK/gdk-sys pull-in)
         working-directory: zwrt
@@ -122,7 +146,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="f7005tv3-lumen-honk-v3-$(date +%Y%m%d-%H%M)"
+          TAG="f7005tv3-lumen-honk-v4-$(date +%Y%m%d-%H%M)"
           gh release create "$TAG" out/* \
-            --title "ZWRT F7005TV3 + lumen + honk v2 $TAG" \
-            --notes "Independent build. Pinned honk deps with --locked to avoid GTK/gdk-sys pull-in. Restored verified apt package list. Files: initramfs.itb (TFTP boot) + squashfs-sysupgrade.bin (persistent)."
+            --title "ZWRT F7005TV3 + lumen + honk v4 $TAG" \
+            --notes "Independent build. Added full Rust toolchain: stable 1.100.0 + aarch64-unknown-linux-musl target + nightly-2026-10-20 + bpf-linker 0.11.0 + libclang-dev. Pinned honk deps with --locked. Files: initramfs.itb (TFTP boot) + squashfs-sysupgrade.bin (persistent)."
